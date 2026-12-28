@@ -4,25 +4,21 @@
 # (drop this directory into your project's `components/` folder).
 
 set(LHDCV5_SOURCES
-    src/lhdcv5_math.c
-    src/lhdcv5_arith.c
-    src/lhdcv5_bitout.c
-    src/lhdcv5_fft.c
-    src/lhdcv5_level.c
-    src/lhdcv5_header.c
-    src/lhdcv5_freq.c
+    src/lhdcv5_api.c
+    src/lhdcv5_frame.c
+    src/lhdcv5_kernels.c
     src/lhdcv5_tables.c
-    src/lhdcv5_workspace.c
-    src/lhdcv5_process.c
-    src/lhdcv5_cirbuf.c
-    src/lhdcv5_api.c)
+    src/lhdcv5_transform.c)
 
 if(ESP_PLATFORM)
   idf_component_register(
-    SRCS ${LHDCV5_SOURCES}
+    SRCS ${LHDCV5_SOURCES} src/lhdcv5_kernels_lx6.S
     INCLUDE_DIRS include
     PRIV_INCLUDE_DIRS src)
-  # ESP32: cap at 96 kHz by default to save RAM; override as you need.
+  # One optimization level in every project. -ffp-contract=off: the rate control needs one rounding per operation, otherwise the
+  # streams differ from the reference encoder.
+  target_compile_options(${COMPONENT_LIB} PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -ffp-contract=off -fno-math-errno>)
+  # A lower limit saves RAM (see README), for example:
   # target_compile_definitions(${COMPONENT_LIB} PRIVATE LHDCV5_MAX_SAMPLE_RATE=96000)
   return()
 endif()
@@ -32,6 +28,9 @@ project(lhdcv5_enc C)
 
 add_library(lhdcv5_enc STATIC ${LHDCV5_SOURCES})
 target_include_directories(lhdcv5_enc PUBLIC include PRIVATE src)
+if(NOT MSVC)
+  target_compile_options(lhdcv5_enc PRIVATE -ffp-contract=off)
+endif()
 set_property(TARGET lhdcv5_enc PROPERTY C_STANDARD 99)
 
 # Optional RAM cap: cmake -DLHDCV5_MAX_SAMPLE_RATE=48000 ...

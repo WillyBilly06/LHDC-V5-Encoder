@@ -11,7 +11,10 @@ formats (S16/S24), multiple bitrate indexes, and mid-stream bitrate switches
 
 - No OS dependencies, no dynamic allocation required — runs on ESP32, ARM Cortex-M,
   RISC-V, or any little-endian 32/64-bit target with a C99 compiler.
-- Only `libm` (`cos`, `sin`, `floor`) is used, and only during `init`, not per-frame.
+- **Real time on the original ESP32 up to 192 kHz / 24-bit / 1000 kbps on one core**: the
+  inner loops are written for its processor (see *Performance*).
+- 12 to 30 KB of RAM instead of 51 to 117 KB in the first version of this port.
+- No maths library: the transform tables are constants, the same on every platform.
 - Public API mirrors the original `lhdcv5_enc_ffi_*` / `lhdcv5BT_*` surface.
 
 > LHDC is a codec by Savitech/HWA. This port is for interoperability, research and
@@ -22,8 +25,14 @@ formats (S16/S24), multiple bitrate indexes, and mid-stream bitrate switches
 
 ```
 include/lhdcv5_enc.h   public API (the only header you include)
-src/                   library internals (one .c per module of the Rust original)
+src/lhdcv5_api.c       parameters, bitrate control, packet queue
+src/lhdcv5_frame.c     one frame: noise shaping, search for the quantizer step, bit stream
+src/lhdcv5_transform.c low-overlap MDCT
+src/lhdcv5_kernels.c   the inner loops in C
+src/lhdcv5_kernels_lx6.S  the inner loops for the Xtensa LX6 (original ESP32)
+src/lhdcv5_tables.c    constants
 test/ref_encode_c.c    conformance harness (mirrors the Rust ref_encode harness)
+test/trace_encode_c.c  hashes of the working buffers, to find where two builds diverge
 examples/encode_stdin.c raw PCM -> LHDC command-line example
 CMakeLists.txt         plain CMake library + ESP-IDF component (auto-detected)
 library.json           PlatformIO manifest
@@ -59,7 +68,7 @@ original `liblhdcv5.so` produced for the Android Bluetooth stack).
 ### Static allocation (no malloc)
 
 ```c
-static uint64_t enc_mem[LHDCV5-context-size / 8];   // size via lhdcv5_enc_context_size()
+static uint64_t enc_mem[(LHDCV5-context-size + 7) / 8];   // size via lhdcv5_enc_context_size()
 lhdcv5_enc_t *enc = lhdcv5_enc_setup_mem(enc_mem, LHDC_VERSION_1);
 ```
 
@@ -72,15 +81,28 @@ to shrink it:
 
 | `LHDCV5_MAX_SAMPLE_RATE` | context size | supports            |
 |--------------------------|--------------|---------------------|
-| `192000` (default)       | ~117 KB      | all rates           |
-| `96000`                  | ~73 KB       | up to 96 kHz        |
-| `48000`                  | ~51 KB       | 44.1 & 48 kHz       |
+| `192000` (default)       | ~30 KB       | all rates           |
+| `96000`                  | ~18 KB       | up to 96 kHz        |
+| `48000`                  | ~12 KB       | 44.1 & 48 kHz       |
 
-The capped builds remain bit-exact for the rates they support; higher rates are
-rejected at `init` with an error.
+The encoder also needs about 1.6 KB of stack. The capped builds remain bit-exact for the
+rates they support; higher rates are rejected at `init` with an error.
 
-On ESP32, 48 kHz / 16-bit / 400 kbps is the practical sweet spot
-(`-DLHDCV5_MAX_SAMPLE_RATE=48000`, ~51 KB of internal RAM).
+## Performance
+
+Original ESP32 at 240 MHz, one core, everything running from flash. Music-like test signal,
+24-bit input, share of one core (first version of this port → now):
+
+| bitrate   | 48 kHz        | 96 kHz         | 192 kHz        |
+|-----------|---------------|----------------|----------------|
+| 400 kbps  | 56 % → 19 %   | 105 % → 33 %   | 169 % → 56 %   |
+| 900 kbps  | 62 % → 20 %   | 120 % → 36 %   | 204 % → 61 %   |
+| 1000 kbps | 60 % → 19 %   | 117 % → 34 %   | 225 % → 66 %   |
+
+The time per frame varies with the search for the quantizer step: usually one to three trials
+per channel, in rare cases (a sudden change of the signal) several dozen, as in the reference.
+At 192 kHz single frames can take longer than their 5 ms (up to 6.8 ms in these streams), so
+encode a packet or two ahead.
 
 ## Building
 
@@ -98,8 +120,16 @@ cmake --build build
 **Arduino / PlatformIO** — PlatformIO picks up `library.json` as-is. For the plain
 Arduino IDE, copy `src/*` and `include/lhdcv5_enc.h` into one library `src/` folder.
 
-**Anything else** — compile the 12 files in `src/` with your toolchain and add
-`include/` to the include path. C99, little-endian, no other requirements.
+**Anything else** — compile the `.c` files in `src/` (and `lhdcv5_kernels_lx6.S` for an
+Xtensa target) with your toolchain and add `include/` to the include path. C99,
+little-endian, no other requirements.
+
+The rate control calculates with single-precision floats, and its decisions end up in the
+stream. The compiler must not merge a multiplication and an addition into one instruction:
+the sources switch this off for GCC, Clang and MSVC, the CMake file does it as well
+(`-ffp-contract=off`), and other compilers may need an option. The first version of this port
+did not, so on the ESP32 some of its streams differed from the reference (12 of 68 test
+streams); now they are the same there, too.
 
 ## Bitrate control
 
@@ -135,17 +165,29 @@ Results are compared byte-for-byte:
 - 6 mid-stream bitrate-switch scenarios — **identical output**.
 - RAM-capped builds (`96000`, `48000`) re-verified for their supported rates.
 
+The current version was compared with that verified first version:
+
+- 1032 streams of 1000 frames: all sample rates, both formats, all bitrate indexes, MTUs from
+  300 to 8192 bytes, nine kinds of signal (music-like mix, noise, sweep, sine, near silence,
+  silence, full-scale squares, clicks, bursts) — **identical output**.
+- 576 streams of 9000 frames with bitrate changes on the way — **identical output**.
+- On the ESP32 itself: 260 streams, identical to those of the PC, and 4812 tests of the
+  assembly loops against the C loops.
+
 ## Notes & limitations (inherited from the original)
 
 - Stereo (2-channel) input only; mono sources must be duplicated to L/R.
 - 5 ms frame duration only; one frame per `encode` call, exactly `block` samples.
 - 24-bit input is *packed* 3-byte little-endian samples (not 4-byte containers).
 - Little-endian targets only (compile-time checked where the compiler tells us).
+- `lhdcv5_enc_init_encoder()` can be called again on a used context. After a change to a lower
+  sample rate the stream is that of a new context (the original lets old high-frequency
+  values of the previous stream influence the new one).
 - This is the encoder only. A C decoder (`liblhdcv5dec`) already exists upstream —
   see `ESP-IDF/bluedroid/external/liblhdcv5dec/` in the same repository.
 
 ## License
 
 Apache-2.0, same as the AOSP sources this is derived from.
-`src/lhdcv5_fft.c` additionally contains code derived from KISS FFT
-(BSD-3-Clause, Copyright (c) 2003-2010 Mark Borgerding).
+The FFT steps in `src/lhdcv5_kernels.c` and `src/lhdcv5_kernels_lx6.S` are derived from
+KISS FFT (BSD-3-Clause, Copyright (c) 2003-2010 Mark Borgerding).

@@ -24,9 +24,9 @@
  *    targets, define LHDCV5_MAX_SAMPLE_RATE to 48000 or 96000 at compile
  *    time (default 192000). Sample rates above the cap are then rejected
  *    at init time.
- *      LHDCV5_MAX_SAMPLE_RATE=192000  -> context ~= 117 KB
- *      LHDCV5_MAX_SAMPLE_RATE=96000   -> context ~=  73 KB
- *      LHDCV5_MAX_SAMPLE_RATE=48000   -> context ~=  51 KB
+ *      LHDCV5_MAX_SAMPLE_RATE=192000  -> context ~= 30 KB
+ *      LHDCV5_MAX_SAMPLE_RATE=96000   -> context ~= 18 KB
+ *      LHDCV5_MAX_SAMPLE_RATE=48000   -> context ~= 12 KB
  */
 #ifndef LHDCV5_ENC_H
 #define LHDCV5_ENC_H

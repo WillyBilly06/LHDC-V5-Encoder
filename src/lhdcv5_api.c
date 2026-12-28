@@ -1,5 +1,5 @@
 /*
- * Public encoder API: parameter handling, PCM deinterleaving, frame queueing.
+ * Public encoder API: parameter handling, frame queueing.
  * Copyright (C) 2025, The Android Open Source Project
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -35,17 +35,44 @@ static const uint32_t g_bitrate_table_192k[15] = {64,   160,  192,  256,  320,
 
 /* ---------------- encoder parameters ---------------- */
 
+typedef struct {
+  uint32_t version;
+  uint32_t sample_rate;
+  uint32_t bits_per_sample;
+  uint32_t last_bitrate;
+  uint32_t quality_status;
+  uint32_t actual_bitrate;
+  uint32_t max_bitrate_inx;
+  uint32_t min_bitrate_inx;
+  uint32_t samples_per_frame;
+  uint32_t frame_duration;
+  uint32_t max_frame_per_packet;
+  uint32_t frame_per_packet;
+  uint32_t host_mtu_size;
+  uint32_t target_mtu_size;
+  uint32_t encode_interval;
+  uint32_t encoded_frame_size;
+  uint32_t max_frame_per_interval;
+  bool update_frame_info;
+  const uint32_t *bitrate_table; /* 15 entries */
+  /* encoded frames waiting for their packet */
+  uint32_t queued_frames;
+  uint32_t queued_bytes;
+  uint8_t queue[LV5E_QUEUE_BYTES];
+  lv5e_core_t core;
+} lv5e_parameters_t;
+
+struct lhdcv5_enc {
+  uint32_t enc_type;
+  int32_t err;
+  lv5e_parameters_t enc;
+};
+
 static int params_new(lv5e_parameters_t *p, uint32_t version) {
   if (version != LV5E_VERSION_1) {
     return LV5E_INT_ERR;
   }
   memset(p, 0, sizeof(*p));
-  if (lv5e_enc_context_new(&p->lhdc_enc, 2, LV5E_KHZ_MAX, 50, 0) != 0) {
-    return LV5E_INT_ERR;
-  }
-  if (lv5e_enc_context_set_version(&p->lhdc_enc, version) != 0) {
-    return LV5E_INT_ERR;
-  }
   p->version = version;
   p->sample_rate = LHDC_SR_48000HZ;
   p->bits_per_sample = LHDCBT_SMPL_FMT_S24;
@@ -57,8 +84,6 @@ static int params_new(lv5e_parameters_t *p, uint32_t version) {
   p->frame_duration = LHDC_FRAME_5MS;
   p->host_mtu_size = LHDC_MTU_2MBPS;
   p->encode_interval = LHDC_ENC_INTERVAL_20MS;
-  lv5e_cirbuf_new(&p->input_cbuf,
-                  LV5E_MAX_QUEUE_FRAMES * LV5E_MAX_ENC_FRAME_SAMPLE * 2);
   p->bitrate_table = g_bitrate_table_44k;
   p->update_frame_info = false;
   return LV5E_INT_OK;
@@ -70,8 +95,8 @@ static int32_t cal_frame_size_and_frames_in_packet(lv5e_parameters_t *handle) {
   uint32_t bytes_per_tick, frames_per_tick, max_output_bytes_per_tick, packet_per_tick;
   uint32_t max_mtu_limit;
 
-  if (handle->bits_per_sample_ui != LHDCBT_SMPL_FMT_S16 &&
-      handle->bits_per_sample_ui != LHDCBT_SMPL_FMT_S24) {
+  if (handle->bits_per_sample != LHDCBT_SMPL_FMT_S16 &&
+      handle->bits_per_sample != LHDCBT_SMPL_FMT_S24) {
     return LHDC_FRET_CODEC_NOT_READY;
   }
   if (handle->frame_duration == LHDC_FRAME_5MS) {
@@ -101,7 +126,7 @@ static int32_t cal_frame_size_and_frames_in_packet(lv5e_parameters_t *handle) {
   if (handle->host_mtu_size < LHDC_MTU_MIN || handle->host_mtu_size > LHDC_MTU_MAX) {
     return LHDC_FRET_CODEC_NOT_READY;
   }
-  bytes_per_sample = handle->bits_per_sample_ui / 8 * 2;
+  bytes_per_sample = handle->bits_per_sample / 8 * 2;
   bytes_per_frame = handle->samples_per_frame * bytes_per_sample;
   target_bytes_per_second = handle->actual_bitrate / 8;
   bytes_per_second = handle->sample_rate * bytes_per_sample;
@@ -134,34 +159,6 @@ static int32_t cal_frame_size_and_frames_in_packet(lv5e_parameters_t *handle) {
   return LHDC_FRET_SUCCESS;
 }
 
-static int32_t read_i32_bits(const uint8_t **input, size_t bytes) {
-  int smear = (int)(4 - bytes) * 8;
-  uint32_t raw = 0;
-  memcpy(&raw, *input, bytes); /* little-endian */
-  *input += bytes;
-  return (int32_t)(raw << smear) >> smear;
-}
-
-static void deinterleave24(const uint8_t *in_0, int32_t *out, size_t out_samples) {
-  size_t left = 0;
-  size_t right = out_samples;
-  size_t i;
-  for (i = 0; i < out_samples; i++) {
-    out[left + i] = read_i32_bits(&in_0, 3);
-    out[right + i] = read_i32_bits(&in_0, 3);
-  }
-}
-
-static void deinterleave16(const uint8_t *in_0, int32_t *out, size_t out_samples) {
-  size_t left = 0;
-  size_t right = out_samples;
-  size_t i;
-  for (i = 0; i < out_samples; i++) {
-    out[left + i] = read_i32_bits(&in_0, 2);
-    out[right + i] = read_i32_bits(&in_0, 2);
-  }
-}
-
 static uint32_t expected_samples_per_frame(uint32_t sample_rate) {
   switch (sample_rate) {
     case 44100:
@@ -192,8 +189,6 @@ static int check_frame_config(const lv5e_parameters_t *p) {
 static int params_init(lv5e_parameters_t *p, uint32_t sampling_freq,
                        uint32_t bits_per_sample, uint32_t bitrate_inx,
                        uint32_t frame_duration, uint32_t mtu, uint32_t interval) {
-  int32_t samples_per_frame = 0;
-  int32_t encoded_frame_size = 0;
   uint32_t tmp_bitrate_inx = 0;
 
   if (p->version != LV5E_VERSION_1) {
@@ -264,25 +259,20 @@ static int params_init(lv5e_parameters_t *p, uint32_t sampling_freq,
     p->last_bitrate = p->bitrate_table[tmp_bitrate_inx];
   }
   p->sample_rate = sampling_freq;
-  p->bits_per_sample_ui = bits_per_sample;
   p->bits_per_sample = bits_per_sample;
   p->frame_duration = frame_duration;
   p->host_mtu_size = mtu;
   p->encode_interval = interval;
   p->max_frame_per_interval = interval * 10 / frame_duration;
-  lv5e_cirbuf_reset(&p->input_cbuf);
-  if (lv5e_enc_init(2, (int32_t)p->bits_per_sample, (int32_t)sampling_freq,
-                    (int32_t)frame_duration, (int32_t)(p->last_bitrate * 1000),
-                    &p->lhdc_enc) != 0) {
+  p->queued_bytes = 0;
+  if (lv5e_core_init(&p->core, sampling_freq, bits_per_sample, p->last_bitrate * 1000) != 0) {
     return LV5E_INT_ERR;
   }
-  lv5e_enc_get_samples_per_frame(&samples_per_frame, &p->lhdc_enc);
-  p->samples_per_frame = (uint32_t)samples_per_frame;
+  p->samples_per_frame = (uint32_t)p->core.n;
   if (check_frame_config(p) != LV5E_INT_OK) {
     return LV5E_INT_ERR;
   }
-  lv5e_enc_get_encoded_frame_size(&encoded_frame_size, &p->lhdc_enc);
-  p->encoded_frame_size = (uint32_t)encoded_frame_size;
+  p->encoded_frame_size = (uint32_t)lv5e_core_frame_bytes(&p->core);
   p->actual_bitrate = p->encoded_frame_size * 8 * 10000 / p->frame_duration;
   if (p->sample_rate == 44100) {
     p->actual_bitrate = (uint32_t)((float)p->actual_bitrate * (float)0.91875);
@@ -401,84 +391,52 @@ static int encoder_get_frame_len(const lv5e_parameters_t *lhdc, uint32_t *out) {
 static int encoder_encode(lv5e_parameters_t *lhdc, const uint8_t *in_0, size_t in_len,
                           uint8_t *out, size_t out_len, uint32_t *written_bytes,
                           uint32_t *out_frames) {
-  uint32_t ch_num = 2;
-  uint32_t out_frames_cnt = 0;
-  int32_t encoded_bytes = 0;
-  int32_t encoded_frame_size = 0;
-  uint32_t samples_per_frame;
-  lv5e_cirbuf_t *cbuf;
-  uint32_t frame_per_packet;
-  uint32_t bytes_per_frame_in, bytes_per_frame;
-  uint8_t *out_tmp;
-  uint32_t enc_bytes_cnt = 0;
-  size_t item_cnt;
+  uint32_t frame_size;
 
   *out_frames = 0;
   *written_bytes = 0;
-  if (lhdc->version != LV5E_VERSION_1) {
+  if (lhdc->version != LV5E_VERSION_1 || check_frame_config(lhdc) != LV5E_INT_OK) {
     return LV5E_INT_ERR;
   }
-  samples_per_frame = lhdc->samples_per_frame;
-  if (check_frame_config(lhdc) != LV5E_INT_OK) {
-    return LV5E_INT_ERR;
-  }
-  cbuf = &lhdc->input_cbuf;
-  if (lhdc->update_frame_info) {
-    int32_t predict_to_update_new_bitrate = 0;
+  /* A new bitrate starts with a new packet. */
+  if (lhdc->update_frame_info && lhdc->queued_bytes == 0) {
     lhdc->update_frame_info = false;
-    if (lv5e_cirbuf_len(cbuf) == 0) {
-      predict_to_update_new_bitrate = 1;
+    if (lv5e_core_set_bitrate(&lhdc->core, lhdc->last_bitrate * 1000) != 0) {
+      return LV5E_INT_ERR;
     }
-    lhdc->update_frame_info = (predict_to_update_new_bitrate != 1);
-    if (predict_to_update_new_bitrate == 1) {
-      if (lv5e_enc_set_bitrate((int32_t)(lhdc->last_bitrate * 1000), &lhdc->lhdc_enc) !=
-          0) {
-        return LV5E_INT_ERR;
-      }
-      lv5e_enc_get_encoded_frame_size(&encoded_frame_size, &lhdc->lhdc_enc);
-      lhdc->encoded_frame_size = (uint32_t)encoded_frame_size;
-      lhdc->actual_bitrate = lhdc->encoded_frame_size * 8 * 10000 / lhdc->frame_duration;
-      if (lhdc->sample_rate == 44100) {
-        lhdc->actual_bitrate = (uint32_t)((float)lhdc->actual_bitrate * (float)0.91875);
-      }
-      cal_frame_size_and_frames_in_packet(lhdc);
+    lhdc->encoded_frame_size = (uint32_t)lv5e_core_frame_bytes(&lhdc->core);
+    lhdc->actual_bitrate = lhdc->encoded_frame_size * 8 * 10000 / lhdc->frame_duration;
+    if (lhdc->sample_rate == 44100) {
+      lhdc->actual_bitrate = (uint32_t)((float)lhdc->actual_bitrate * (float)0.91875);
     }
+    cal_frame_size_and_frames_in_packet(lhdc);
   }
-  frame_per_packet = lhdc->max_frame_per_packet;
-  if (frame_per_packet == 0 || frame_per_packet > lhdc->max_frame_per_interval) {
+  if (lhdc->max_frame_per_packet == 0 ||
+      lhdc->max_frame_per_packet > lhdc->max_frame_per_interval) {
     return LV5E_INT_ERR;
   }
-  encoded_frame_size = (int32_t)lhdc->encoded_frame_size;
-  if (encoded_frame_size <= 0 || encoded_frame_size >= (int32_t)LHDC_MTU_3MBPS) {
+  frame_size = lhdc->encoded_frame_size;
+  if (frame_size == 0 || frame_size >= LHDC_MTU_3MBPS ||
+      in_len < lhdc->samples_per_frame * 2 * lhdc->bits_per_sample / 8) {
     return LV5E_INT_ERR;
   }
-  bytes_per_frame_in = samples_per_frame * ch_num * lhdc->bits_per_sample / 8;
-  bytes_per_frame = samples_per_frame * ch_num * (uint32_t)sizeof(int32_t);
-  if (in_len < bytes_per_frame_in ||
-      sizeof(lhdc->enc_in_buf) < (size_t)bytes_per_frame) {
-    return LV5E_INT_ERR; /* BufTooSmall */
+  /* The queue only fills up when the caller ignores LHDC_FRET_BUF_NOT_ENOUGH: then the newest frame replaces the one before. */
+  if (lhdc->queued_bytes + frame_size > sizeof(lhdc->queue)) {
+    lhdc->queued_bytes = lhdc->queued_bytes > frame_size ? lhdc->queued_bytes - frame_size : 0;
   }
-  if (lhdc->bits_per_sample_ui == LHDCBT_SMPL_FMT_S24) {
-    deinterleave24(in_0, lhdc->enc_in_buf, samples_per_frame);
-  } else if (lhdc->bits_per_sample_ui == LHDCBT_SMPL_FMT_S16) {
-    deinterleave16(in_0, lhdc->enc_in_buf, samples_per_frame);
-  } else {
-    return LV5E_INT_ERR;
-  }
-  out_tmp = (uint8_t *)lhdc->enc_out_buf;
-  lv5e_enc_encode(lhdc->enc_in_buf, out_tmp, &encoded_bytes, &lhdc->lhdc_enc);
-  item_cnt = lv5e_cirbuf_put(cbuf, out_tmp, (size_t)encoded_bytes);
-  if ((uint32_t)item_cnt >= lhdc->frame_per_packet) {
-    size_t queued = lv5e_cirbuf_len(cbuf);
-    if (out_len < queued) {
+  lv5e_core_encode(&lhdc->core, in_0, lhdc->queue + lhdc->queued_bytes);
+  lhdc->queued_bytes += frame_size;
+  lhdc->queued_frames += 1;
+  if (lhdc->queued_frames >= lhdc->frame_per_packet) {
+    if (out_len < lhdc->queued_bytes) {
       return LHDC_FRET_BUF_NOT_ENOUGH;
     }
-    out_frames_cnt = (uint32_t)item_cnt;
-    enc_bytes_cnt = (uint32_t)queued;
-    lv5e_cirbuf_get(cbuf, out, queued);
+    memcpy(out, lhdc->queue, lhdc->queued_bytes);
+    *written_bytes = lhdc->queued_bytes;
+    *out_frames = lhdc->queued_frames;
+    lhdc->queued_bytes = 0;
+    lhdc->queued_frames = 0;
   }
-  *written_bytes = enc_bytes_cnt;
-  *out_frames = out_frames_cnt;
   return LV5E_INT_OK;
 }
 
